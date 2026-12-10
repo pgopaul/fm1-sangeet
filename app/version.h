@@ -4,5 +4,7 @@
 
 #define FM1_RELEASE_VERSION "V14"
 #define FM1_UPDATE_PRODUCT "FM-1_8000014"
+/* FM1 Sangeet release, shown on the startup and HOME screens. */
+#define FM1_SANGEET_VERSION "0.1"
 
 #endif

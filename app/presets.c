@@ -1,285 +1,389 @@
-/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
+ * FM1 Sangeet factory projects: sixteen taals and styles.
+ *
+ * Each project is a small text recipe expanded into the normal editable
+ * project format at load time (no 4 KiB images in program Flash):
+ *  - theka: tabla bols per matra on the SAMPLER track (built-in tabla bank);
+ *  - lehra/melody/bass: sargam per matra on DX7 tracks;
+ *  - tanpura: Pa Sa Sa Sa(kharaj) plucks spread over the cycle;
+ *  - folk drums and claps: one character per step.
+ * Grouping "(a b)" divides one matra; "-" holds the previous swara; "." rests.
+ * The sequencer loops at 16/32/48/64 steps, so taals whose matras fit that
+ * grid (6, 8, 12, 16) are used; Rupak and Jhaptaal need a future taal player. */
 #include "instrument.h"
 #include "fm_patch.h"
 #include "drum808.h"
 #include "sampledrum.h"
+#include "sangeet_voices.h"
 #include <string.h>
 
-/* FM1 arrangements. Small musical recipes expand into the normal
- * editable project format, avoiding sixteen 4 KiB images in program Flash.
- * No random generation, engine allocation or live-state changes happen here.
- * Notes are MIDI pitches; masks read from bit 0 (the first sixteenth note).
- * Unused tracks stay empty, muted, and use the small PSG engine. */
-enum { KEYS, BASS, ARP, LEAD, PAD, BEAT, PERC, STAB };
-enum { ELECTRIC, BELL, ORGAN, ROUND_BASS, WARM_PAD, REED,
-       SOFT_EP, CLAV, GUITAR, MARIMBA, VIBES, BRASS, STRINGS, SUB_BASS, METAL, SOFT_LEAD };
+/* Sampler pads in the built-in tabla bank. */
+enum { P_GE, P_NA, P_TIN, P_TUN, P_TE, P_KE, P_GHE, P_JH };
+#define B(p) (1U << (p))
+/* Bols are written one letter each: D dha, d dhin/dhi/din, N na/ta, t tin/di,
+ * U tun/tu, T te/ti/ra/tit, K ke/ka/ki/kat, G ge/ga, h ghe (bayan meend),
+ * J manjira. "+" plays two together (D+J = dha with manjira); "-" is a rest. */
+static const char bol_codes[] = "DdNtUTKGhJ";
+static const uint8_t bol_masks[] = {B(P_NA)|B(P_GE), B(P_TIN)|B(P_GE), B(P_NA), B(P_TIN), B(P_TUN),
+    B(P_TE), B(P_KE), B(P_GE), B(P_GHE), B(P_JH)};
+#undef B
+
+enum part_kind { TABLA, TANPURA, MELODY, BASS, DRUMS, CLAPS, CHORDS };
 struct part {
-    uint8_t source : 3, role : 3;
-    uint8_t tone, level, sends;
+    uint8_t kind, program, level, sends; /* sends: reverb + 16 * delay (0..15 each). */
+    const char *text;                    /* NULL for TANPURA. */
 };
-struct scene {
+struct project {
     char name[13];
-    uint8_t bpm, root, minor, swing, rhythm, motif, count;
-    uint8_t decay, delay_steps, feedback, fx_level;
+    uint8_t raga;                        /* Index in raga.c's table. */
+    uint8_t bpm, spm, matras, swing, shruti, chord;
+    uint8_t reverb, feedback, fx_level;
     struct part part[5];
 };
-#define FM(tone, role, level, rev, dly) {GROOVE_DX7, role, tone, level, rev + 16*dly}
-#define AC(tone, role, level, rev, dly) {GROOVE_303, role, tone, level, rev + 16*dly}
-#define PS(tone, role, level, rev, dly) {GROOVE_PSG, role, tone, level, rev + 16*dly}
-#define PL(tone, role, level, rev, dly) {GROOVE_PLUCK, role, tone, level, rev + 16*dly}
-#define DR(level) {GROOVE_808, BEAT, 0, level, 0}
-#define SA(role, level) {GROOVE_SAMPLE, role, 0, level, 1}
-/* Sixteen genre sketches. Sends are intentional per part: bass stays
- * dry, keys get a small room, sparse leads and arps get tempo-related echoes.
- * delay_steps counts sixteenths at the scene's initial tempo. */
-static const struct scene scenes[GROOVE_FACTORY_PROJECTS] = {
-    {"NEON KEYS",   104,45,1, 8,0,0,4, 64,2,34,76, {FM(ELECTRIC,KEYS,96,4,1), FM(ROUND_BASS,BASS,92,0,0), PL(0,ARP,76,3,3), SA(BEAT,82)}},
-    {"ACID ALLEY",  130,38,1, 0,1,1,3, 38,2,42,68, {AC(1,BASS,42,0,1), DR(86), FM(SOFT_LEAD,LEAD,77,2,4)}},
-    {"VELVET DUSK",  82,41,1,18,2,2,4, 72,1,28,78, {FM(SOFT_EP,KEYS,102,5,0), FM(SUB_BASS,BASS,92,0,0), SA(BEAT,76), FM(VIBES,LEAD,76,4,3)}},
-    {"GLASS TIDE",   72,38,0, 0,0,3,3, 98,1,52,94, {FM(BELL,LEAD,94,7,5), PL(1,ARP,85,7,4), FM(WARM_PAD,PAD,89,7,0)}},
-    {"CHIP PARADE", 142,36,0, 0,3,4,4, 40,2,24,66, {PS(0,LEAD,64,2,2), PS(1,BASS,80,0,0), DR(76), FM(MARIMBA,ARP,76,2,1)}},
-    {"WOODLAND",     96,43,0, 5,4,5,4, 68,1,30,82, {PL(0,KEYS,105,5,1), FM(REED,LEAD,90,5,2), SA(PERC,68), FM(ROUND_BASS,BASS,87,0,0)}},
-    {"NIGHT DRIVE", 116,36,1, 0,1,0,4, 70,2,38,76, {FM(ROUND_BASS,BASS,96,0,0), FM(STRINGS,PAD,75,5,0), AC(2,ARP,28,2,3), DR(84)}},
-    {"DUB HARBOUR",  76,38,1,10,5,2,4, 74,1,70,84, {FM(SUB_BASS,BASS,99,0,0), FM(ORGAN,STAB,84,4,6), DR(82), PL(1,LEAD,74,3,5)}},
-    {"METRO FUNK",  112,40,1,12,6,5,4, 42,1,24,68, {FM(CLAV,STAB,97,2,0), AC(0,BASS,37,0,0), SA(BEAT,83), FM(BRASS,LEAD,73,3,1)}},
-    {"ORBIT BELLS",  92,45,1, 0,3,3,4, 86,2,48,78, {FM(BELL,LEAD,83,5,4), FM(MARIMBA,ARP,68,3,2), FM(SUB_BASS,BASS,82,0,0), DR(72)}},
-    {"DESERT STEP", 108,38,1, 8,7,1,4, 62,2,35,76, {PL(2,LEAD,87,4,3), AC(3,BASS,37,0,0), DR(79), FM(REED,PAD,60,4,0)}},
-    {"SOFT CURRENT",88,41,0,10,2,2,4, 62,1,27,76, {FM(SOFT_EP,KEYS,103,4,0), FM(ROUND_BASS,BASS,86,0,0), SA(PERC,65), FM(GUITAR,LEAD,81,3,2)}},
-    {"BROKEN GRID", 134,36,1, 6,6,4,4, 46,2,42,70, {AC(2,BASS,38,0,1), FM(ORGAN,STAB,78,2,3), SA(BEAT,82), FM(METAL,LEAD,65,3,4)}},
-    {"SUNRISE POP", 122,43,0, 0,0,5,5, 68,2,32,76, {FM(WARM_PAD,PAD,72,5,0), FM(ROUND_BASS,BASS,91,0,0), PL(0,ARP,75,3,3), SA(BEAT,84), FM(SOFT_LEAD,LEAD,82,3,2)}},
-    {"MINIMAL ROOM",124,45,1, 4,1,1,3, 46,2,45,72, {AC(1,BASS,39,0,1), DR(89), FM(CLAV,STAB,70,2,4)}},
-    {"AFTERGLOW",    68,36,0, 0,0,3,2, 90,1,42,80, {FM(SOFT_EP,KEYS,108,5,1), FM(VIBES,LEAD,90,6,3)}}
-};
-#undef FM
-#undef AC
-#undef PS
-#undef PL
-#undef DR
-#undef SA
+#define T(level, text) {TABLA, 0, level, 3, text}
+#define TP(prog, level) {TANPURA, prog, level, 4, NULL}
+#define M(prog, level, rev, dly, text) {MELODY, prog, level, (rev) + 16 * (dly), text}
+#define BS(prog, level, text) {BASS, prog, level, 0, text}
+#define DR(prog, level, text) {DRUMS, prog, level, 2, text}
+#define CL(level, text) {CLAPS, 0, level, 3, text}
+#define CH(prog, level, text) {CHORDS, prog, level, 4, text}
 
-/* Kick, backbeat, closed hat, open hat and a small percussion response. */
-static const uint16_t beats[8][5] = {
-    {0x0101,0x1010,0x5555,0x4000,0x0080},
-    {0x1111,0x1010,0x4444,0x0400,0x8000},
-    {0x0401,0x1010,0x4545,0x0000,0x8000},
-    {0x0141,0x1010,0x5555,0x4000,0x0080},
-    {0x0101,0x1010,0x0505,0x0000,0x4400},
-    {0x0100,0x0100,0x5555,0x0000,0x4080},
-    {0x0841,0x1010,0x5555,0x4000,0x0080},
-    {0x0409,0x1010,0x4545,0x0400,0x2080}
+static const struct project projects[GROOVE_FACTORY_PROJECTS] = {
+    {"TEENTAAL", 1 /* YAMAN */, 100, 4, 16, 0, 1, 0, 78, 30, 78, {
+        T(100, "DddD|DddD|DttN|NddD"),
+        TP(SV_TANPURA_M, 74),
+        M(SV_HARMONIUM, 84, 4, 0, "G-RSN,RG-MPDNDPM(GR)")}},
+    {"TEENTAAL DRT", 6 /* KAFI */, 168, 4, 16, 0, 1, 0, 70, 30, 76, {
+        T(100, "DddD|DddD|DttN|NddD"),
+        TP(SV_TANPURA_M, 70),
+        M(SV_SITAR, 92, 4, 0, "R-gmP-DP(mg)RS-n,SRg")}},
+    {"EKTAAL", 2 /* BHUPALI */, 72, 4, 12, 0, 1, 0, 84, 34, 82, {
+        T(100, "dd|(DG)(TTKN)|UN|KN|(DG)(TTKN)|dN"),
+        TP(SV_TANPURA_M, 76),
+        M(SV_SANTOOR, 88, 6, 2, "GRSD,SRGPDPGR")}},
+    {"CHAUTAAL", 8 /* BHAIRAV */, 88, 4, 12, 0, 1, 0, 86, 30, 82, {
+        T(104, "DD|dN|(KN)D|dN|(TN)(KN)|(Gt)(GN)"),
+        TP(SV_TANPURA_M, 78),
+        M(SV_RUDRA_VEEN, 90, 6, 0, "S-GmP-d-PmGr")}},
+    {"TILWADA", 14 /* MALKAUNS */, 60, 4, 16, 0, 1, 0, 88, 34, 84, {
+        T(96, "D(TTKN)dd|DDtt|N(TTKN)dd|DDdd"),
+        TP(SV_TANPURA_M, 78),
+        M(SV_SARANGI, 86, 6, 0, "g-mgS-n,Sgmd-ndmg")}},
+    {"KEHERWA", 4 /* KHAMAJ */, 100, 2, 8, 8, 0, 0, 70, 28, 72, {
+        T(100, "D+JGNT|N+JKdN"),
+        TP(SV_TANPURA_M, 66),
+        M(SV_HARMONIUM, 86, 3, 0, "GmP-DPmGmGRSRG--GmPDnDP-mGRGS---")}},
+    {"DADRA", 22 /* PAHADI */, 176, 4, 6, 0, 0, 0, 80, 34, 80, {
+        T(100, "DdN|DTN"),
+        TP(SV_TANPURA_M, 70),
+        M(SV_SANTOOR, 88, 6, 2, "GRSD,P,D,S-RGP(GR)")}},
+    {"BHAJANI", 7 /* BHAIRAVI */, 108, 2, 8, 6, 0, 0, 74, 30, 74, {
+        T(100, "d+J--N|d+JdN-"),
+        TP(SV_TANPURA_M, 64),
+        M(SV_BHAJAN_HAR, 86, 4, 0, "SrgmP-mgmgrgS---gmPdndP-mgrgrS--"),
+        DR(SV_DHOLAK, 82, "X..x..x.X.x...x.")}},
+    {"ADDHA", 6 /* KAFI */, 96, 4, 16, 0, 1, 0, 80, 30, 78, {
+        T(100, "D(-d)(-D)D|D(-d)(-D)D|D(-t)(-N)N|N(-d)(-D)D"),
+        TP(SV_TANPURA_M, 72),
+        M(SV_SARANGI, 86, 5, 0, "P-(mg)R(gm)P-PnDPmgR(n,S)R")}},
+    {"QAWWALI", 17 /* BHIMPALASI */, 96, 2, 8, 10, 0, 10, 72, 30, 74, {
+        T(100, "D-dN|dD-N"),
+        TP(SV_TANPURA_M, 60),
+        M(SV_QAWWALI_HR, 82, 3, 0, "n,SgmP-mgmgRS--n,SgmPnDPm-gmgRS---"),
+        CL(86, "....C.......C...C.......C.....CC"),
+        DR(SV_DHOLAK, 78, "X...x.x.X...x.xx")}},
+    {"GARBA", 3 /* BILAWAL */, 172, 4, 6, 0, 0, 1, 70, 30, 72, {
+        T(80, "D+J-N|D+J-N"),
+        DR(SV_DHOL, 92, "X.......x...X...x...x..."),
+        M(SV_SHEHNAI, 80, 3, 1, "G-G(mG)RSR-GmP-"),
+        CL(70, "............C...........C......................."),
+        CH(SV_STRINGS_FS, 62, "S-----P,--S--")}},
+    {"BHANGRA", 4 /* KHAMAJ */, 100, 2, 8, 12, 0, 1, 68, 30, 70, {
+        DR(SV_DHOL, 96, "X..x..X.X..x..x."),
+        M(SV_TUMBI, 88, 2, 1, "S'S'(PS')S'.(S'P)S'.S'S'(PS')S'.(nP)S'."),
+        T(64, "D-TN|D-TN"),
+        CL(76, "....C.......C..."),
+        BS(SV_DISCO_BASS, 84, "S-.S.SP,.S-.S.n,P,.")}},
+    {"DANDIYA", 4 /* KHAMAJ */, 122, 2, 8, 6, 0, 0, 70, 30, 72, {
+        T(96, "DGNT|NKdN"),
+        DR(SV_KARTAL, 74, "..x...x...x...x."),
+        M(SV_BANSURI, 84, 4, 1, "GmP-D-PmG-mGR-S-GmPDnDP-mGRGS---"),
+        DR(SV_DHOLAK, 80, "X.....x.X...x...")}},
+    {"LAVANI", 7 /* BHAIRAVI */, 140, 2, 8, 4, 0, 0, 64, 28, 68, {
+        DR(SV_DHOLAK, 96, "X.x.X.x.X.x.Xxx."),
+        M(SV_EKTARA, 80, 2, 0, "S(SS)S(SS)S(SS)P,(SS)"),
+        T(70, "DGNT|NKdN"),
+        M(SV_HARMONIUM, 82, 3, 0, "SrgmP-mgrgrS----gmPdPmgrgrSn,S---")}},
+    {"FILMI 70S", 22 /* PAHADI */, 104, 2, 8, 6, 0, 0, 76, 34, 78, {
+        T(92, "DGNT|NKdN"),
+        BS(SV_DISCO_BASS, 86, "S.P,.S.P,(D,P,)S.P,.G,.P,."),
+        CH(SV_FILM_STRNG, 66, "S-------m,---P,---"),
+        M(SV_SANTOOR, 86, 6, 2, "G-PGRSD,-SRG-PDPGR-SRG---......(D,S)R")}},
+    {"RIYAAZ", 1 /* YAMAN */, 80, 4, 16, 0, 1, 0, 80, 30, 76, {
+        TP(SV_TANPURA_M, 90),
+        T(64, "DddD|DddD|DttN|NddD")}},
 };
-static const uint16_t bass_masks[6] = {0x1525,0x6d6b,0x0501,0x1101,0x5555,0x4929};
-static const int8_t melodies[6][16] = {
-    {0,-1,2,-1,4,-1,2,1, 0,-1,4,-1,5,4,2,-1},
-    {0,0,-1,4,0,-1,2,0, 5,-1,4,2,-1,0,2,-1},
-    {-1,-1,2,-1,4,-1,-1,2, -1,1,-1,-1,0,-1,-1,-1},
-    {4,-1,-1,-1,2,-1,1,-1, 0,-1,-1,2,5,-1,-1,-1},
-    {0,2,4,5,4,-1,2,-1, 1,2,4,-1,5,4,2,-1},
-    {-1,0,-1,2,-1,4,2,-1, 5,-1,4,2,-1,1,0,-1}
-};
-static unsigned bar_root(const struct scene *s, unsigned bar)
+#undef T
+#undef TP
+#undef M
+#undef BS
+#undef DR
+#undef CL
+#undef CH
+
+/* Sargam to semitones above Sa. */
+static int swara(char c)
 {
-    static const uint8_t progression[4][4] = {{0,7,9,5},{0,8,3,10},{0,9,2,7},{0,5,8,7}};
-    return s->root + progression[s->minor + 2*(s->motif & 1U)][bar];
+    static const char tokens[] = "SrRgGmMPdDnN";
+    const char *at = c ? strchr(tokens, c) : NULL;
+    return at ? (int)(at - tokens) : -1;
 }
-static unsigned bar_minor(const struct scene *s, unsigned bar)
+static unsigned sargam_mode;
+/* Split the next whitespace token (also "(" and ")") from *s into out. */
+static unsigned next_token(const char **s, char out[12])
 {
-    static const uint8_t quality[4][4] = {{0,0,1,0},{1,0,0,0},{0,1,1,0},{1,1,0,0}};
-    return quality[s->minor + 2*(s->motif & 1U)][bar];
+    const char *p = *s;
+    while (*p == ' ' || *p == '|') ++p;
+    unsigned n = 0;
+    if (*p == '(' || *p == ')') out[n++] = *p++;
+    else if (sargam_mode == 2 && *p) {
+        out[n++] = *p++;
+        while (*p == '+' && p[1] && n < 10) { out[n++] = *p++; out[n++] = *p++; }
+    } else if (sargam_mode && *p) {
+        /* Sargam is written without spaces: one swara plus its saptak marks. */
+        out[n++] = *p++;
+        while ((*p == '\'' || *p == ',') && n < 11) out[n++] = *p++;
+    } else
+        while (*p && *p != ' ' && *p != '|' && *p != '(' && *p != ')' && n < 11) out[n++] = *p++;
+    out[n] = 0;
+    *s = p;
+    return n;
 }
-static FM1_DSP_DATA const char fm_names[FM1_FM_FACTORY_PROGRAMS][11] = {
-    "NEON KEYS ","ORBIT BELL","SOFT ORGAN","ROUND BASS","WARM AIR  ","WOOD REED ",
-    "SOFT EP   ","DRY CLAV  ","FM GUITAR ","MARIMBA   ","VIBES     ","SOFT BRASS",
-    "FM STRINGS","SUB BASS  ","METAL HIT ","SOFT LEAD "
-};
-/* Three independently voiced operator pairs: body, colour and transient.
- * Unequal carrier levels avoid three identical full-level voices stacking. */
-/* Pack recipe fields without changing the serialized patch layout. */
-struct fm_pair { uint8_t level, coarse : 2, detune : 4, mod, ratio, fine, decay, body; };
-_Static_assert(sizeof(struct part) == 4 && sizeof(struct fm_pair) == 7, "compact recipes");
-struct fm_voice {
-    uint8_t attack, decay, settle, release, body, sustain, mod_attack, mod_release, feedback;
-    struct fm_pair pair[3];
-};
-static FM1_DSP_DATA const struct fm_voice voices[FM1_FM_FACTORY_PROGRAMS] = {
-    {96,52,30,62,84,0,99,66,0, {{98,1,7,54,1,0,65,38},{91,1,8,60,1,0,57,58},{79,1,6,48,7,0,80,0}}},
-    {99,50,28,53,70,0,99,62,0, {{96,1,7,58,3,50,59,0},{82,2,7,48,7,0,68,0},{69,3,7,35,11,0,80,0}}},
-    {95,65,45,78,99,99,95,78,0, {{90,1,7,0,1,0,65,0},{87,2,7,0,1,0,65,0},{74,3,7,0,1,0,65,0}}},
-    {97,72,46,82,91,84,99,86,0, {{99,1,7,42,1,0,76,32},{74,2,7,32,1,0,82,20},{0,1,7,0,1,0,80,0}}},
-    {53,47,36,52,96,92,49,55,0, {{90,1,5,42,1,0,55,82},{84,1,9,34,2,0,53,76},{73,2,7,27,1,0,52,78}}},
-    {84,61,46,72,94,89,78,77,1, {{95,1,7,61,2,0,63,86},{82,1,8,38,1,0,68,75},{70,3,7,29,1,0,72,60}}},
-    {94,49,28,60,86,0,96,64,0, {{98,1,7,44,1,0,60,35},{86,1,8,38,3,0,66,20},{72,2,6,31,1,0,72,0}}},
-    {99,75,47,80,42,0,99,83,1, {{96,1,7,67,1,0,82,18},{81,2,7,55,2,0,86,0},{0,1,7,0,1,0,80,0}}},
-    {97,57,32,66,69,0,99,74,0, {{97,1,7,55,1,0,72,18},{83,2,7,46,3,0,81,0},{66,3,7,38,5,0,85,0}}},
-    {99,67,37,72,34,0,99,81,0, {{98,1,7,60,3,0,85,0},{74,2,7,46,5,0,88,0},{58,3,7,32,7,0,91,0}}},
-    {98,52,25,55,78,0,99,65,0, {{94,1,7,56,4,0,76,0},{76,2,8,39,3,0,81,0},{66,3,6,28,2,0,84,0}}},
-    {81,62,42,72,96,90,67,75,1, {{95,1,7,67,1,0,62,90},{84,1,8,46,1,0,65,83},{70,2,6,40,2,0,68,75}}},
-    {61,48,39,54,96,94,57,58,0, {{89,1,5,54,1,0,55,89},{83,1,9,36,2,0,55,83},{72,2,7,30,4,0,58,76}}},
-    {95,72,44,84,96,94,99,86,0, {{99,1,7,0,1,0,80,0},{0,1,7,0,1,0,80,0},{0,1,7,0,1,0,80,0}}},
-    {99,65,40,72,48,0,99,76,0, {{89,1,7,65,7,31,67,0},{70,2,7,58,11,47,73,0},{56,3,7,48,13,79,78,0}}},
-    {88,60,40,71,96,90,82,75,1, {{96,1,7,45,1,0,65,83},{80,1,8,31,2,0,70,72},{71,2,6,24,1,0,74,66}}}
-};
-static void demo_voice(uint8_t p[156], unsigned tone)
+/* Expand one text pattern into (step, value, subdivision) events. The
+ * callback receives each token positioned at its first step and length. */
+typedef void (*event_fn)(struct groove_project *p, unsigned track, const char *token,
+                         unsigned step, unsigned length, unsigned matra, unsigned sub);
+static unsigned expand(struct groove_project *p, unsigned track, const char *text, unsigned first,
+                       unsigned spm, unsigned limit, event_fn emit)
 {
-    const struct fm_voice *sound = &voices[tone];
-    memset(p, 0, 156);
-    memcpy(p + 145, fm_names[tone], 10);
-    for (unsigned op = 0; op < 6; ++op) {
-        uint8_t *v = p + 21 * op;
-        const struct fm_pair *pair = &sound->pair[op / 2];
-        unsigned carrier = op & 1U;
-        v[0] = carrier ? sound->attack : sound->mod_attack;
-        v[1] = carrier ? sound->decay : pair->decay;
-        v[2] = sound->settle; v[3] = carrier ? sound->release : sound->mod_release;
-        v[4] = 99; v[5] = carrier ? sound->body : pair->body;
-        v[6] = carrier ? sound->sustain : sound->sustain ? pair->body : 0;
-        v[8] = 50; v[10] = carrier ? 8 : 18; v[13] = 1;
-        v[15] = carrier ? 2 : 4;
-        v[16] = carrier ? pair->level : pair->mod;
-        v[18] = carrier ? pair->coarse : pair->ratio;
-        v[19] = carrier ? 0 : pair->fine; v[20] = pair->detune;
-        if (tone == ORGAN) {
-            static FM1_DSP_DATA const uint8_t levels[6] = {89,77,84,68,59,52};
-            static FM1_DSP_DATA const uint8_t ratios[6] = {1,2,3,4,6,8};
-            v[16] = levels[op]; v[18] = ratios[op]; v[19] = 0;
-            v[5] = v[6] = 99; v[15] = 1; v[20] = 7;
+    const char *s = text;
+    unsigned step = first, matra = 0;
+    char token[12];
+    while (step < limit && next_token(&s, token)) {
+        if (token[0] == '(') {
+            /* Count members, then divide the matra between them. */
+            const char *scan = s; unsigned count = 0; char t[12];
+            while (next_token(&scan, t) && t[0] != ')') ++count;
+            unsigned at = 0;
+            while (next_token(&s, token) && token[0] != ')') {
+                unsigned a = step + at * spm / (count ? count : 1);
+                unsigned b = step + (at + 1) * spm / (count ? count : 1);
+                if (b > a && a < limit) emit(p, track, token, a, b - a, matra, at);
+                ++at;
+            }
+        } else emit(p, track, token, step, spm, matra, 0);
+        step += spm; ++matra;
+    }
+    return step - first;
+}
+static unsigned cycle_steps; /* Steps per taal cycle for accents. */
+static void tabla_event(struct groove_project *p, unsigned track, const char *token,
+                        unsigned step, unsigned length, unsigned matra, unsigned sub)
+{
+    (void)length;
+    unsigned mask = 0;
+    for (const char *t = token; *t; ++t) {
+        const char *at = *t != '+' ? strchr(bol_codes, *t) : NULL;
+        if (at) mask |= bol_masks[at - bol_codes];
+    }
+    if (!mask) return;
+    struct groove_step *c = &p->step[track][step];
+    c->drums |= (uint16_t)mask;
+    unsigned in_cycle = step % cycle_steps;
+    c->velocity = (uint8_t)(in_cycle == 0 ? 124 : sub ? 82 : (matra % 4) == 0 ? 108 : 94);
+    c->note = 0;
+}
+static uint8_t base_note = 60;
+static unsigned melody_chord;
+static int last_note[GROOVE_TRACKS];
+static unsigned last_step[GROOVE_TRACKS];
+/* Close the previous note: hold it to the step before `step`. */
+static void melody_close(struct groove_project *p, unsigned track, unsigned step)
+{
+    if (last_note[track] < 0) return;
+    unsigned start = last_step[track];
+    struct groove_step *c = &p->step[track][start];
+    unsigned gate = 13;
+    if (step > start + 1) {
+        /* Tie through the hold, then end on the last step at the same pitch. */
+        c->drums = (uint16_t)((c->drums & ~(15U << 5)) | (15U << 5) | (1U << 12));
+        struct groove_step *end = &p->step[track][step - 1];
+        end->note = c->note; end->velocity = c->velocity;
+        end->drums = (uint16_t)((c->drums & 31U) | (gate << 5));
+    } else c->drums = (uint16_t)((c->drums & ~(15U << 5)) | (gate << 5));
+    last_note[track] = -1;
+}
+static void melody_event(struct groove_project *p, unsigned track, const char *token,
+                         unsigned step, unsigned length, unsigned matra, unsigned sub)
+{
+    (void)length; (void)matra;
+    if (token[0] == '-') return;           /* Hold: the open note continues. */
+    melody_close(p, track, step);
+    if (token[0] == '.') return;
+    int s = swara(token[0]);
+    if (s < 0) return;
+    int note = base_note + s;
+    for (const char *m = token + 1; *m; ++m) note += *m == '\'' ? 12 : *m == ',' ? -12 : 0;
+    if (note < 0 || note > 120) return;
+    struct groove_step *c = &p->step[track][step];
+    c->note = (uint8_t)note;
+    c->velocity = (uint8_t)(step % cycle_steps == 0 ? 104 : sub ? 84 : 94);
+    c->drums = (uint16_t)melody_chord;
+    last_note[track] = note; last_step[track] = step;
+}
+static unsigned drum_low, drum_high;
+static void step_string(struct groove_project *p, unsigned track, const char *text, unsigned steps,
+                        unsigned kind)
+{
+    unsigned n = (unsigned)strlen(text);
+    for (unsigned i = 0; n && i < steps; ++i) {
+        char c = text[i % n];
+        struct groove_step *cell = &p->step[track][i];
+        if (kind == CLAPS) {
+            unsigned mask = c == 'C' ? 1U << D8_CP : c == 'R' ? 1U << D8_RS : c == 'B' ? 1U << D8_CB : 0;
+            if (mask) { cell->drums = (uint16_t)mask; cell->velocity = 100; cell->note = 0; }
+        } else if (c == 'X' || c == 'x') {
+            cell->note = (uint8_t)(c == 'X' ? drum_low : drum_high);
+            cell->velocity = (uint8_t)(c == 'X' ? 116 : 92);
+            cell->drums = (uint16_t)(8U << 5);
         }
     }
-    for (unsigned i = 126; i < 130; ++i) p[i] = 99;
-    for (unsigned i = 130; i < 134; ++i) p[i] = 50;
-    p[134] = tone == ORGAN ? 31 : 4; p[135] = sound->feedback;
-    p[136] = 1; p[137] = 28; p[138] = 35; p[141] = 1; p[142] = 4;
-    if (tone == WARM_PAD || tone == STRINGS || tone == REED) { p[139] = 2; p[143] = 2; }
-    p[144] = 24; p[155] = 63;
 }
-static void preset(struct groove_preset *p, const struct part *v)
+static void fm_voice(struct groove_preset *p, unsigned program)
 {
-    p->type = v->source; p->volume = v->level; p->modified = 1;
+    groove_fm_program(p->data, program);
+    p->program = (uint8_t)program;
+    p->modified = 0;
+}
+static void preset(struct groove_preset *p, const struct part *v, unsigned root)
+{
+    memset(p, 0, sizeof *p);
+    p->volume = v->level; p->modified = 1;
     p->controls.envelope[2] = 100;
-    if (v->source == GROOVE_DX7) {
-        demo_voice(p->data, v->tone); p->program = v->tone; p->modified = 0;
-    }
-    else if (v->source == GROOVE_303) {
-        static const uint8_t bass[4][BASS303_NPARAMS] = {
-            {45,24,32,52,62,0,64,96,0,1,14,5},
-            {60,66,73,56,74,0,64,94,6,1,26,10},
-            {65,44,58,39,65,0,64,92,0,1,14,8},
-            {34,18,20,62,42,1,64,100,0,1,20,5}
-        };
-        memcpy(p->data, bass[v->tone], BASS303_NPARAMS);
-        p->program = p->data[BASS303_WAVE]; p->controls.mono = 1;
-    } else if (v->source == GROOVE_808) {
-        /* Public D8_PRESET_BYTES format: selectors, then two parameter sets.
-         * Sound selectors must match each set for a lossless store/load. */
+    if (v->kind == TABLA) {
+        p->type = GROOVE_SAMPLE;
+        p->sampler_pads = SAMPLE_DRUM_PADS;
+        static const uint8_t levels[SAMPLE_DRUM_PADS] = {104, 98, 92, 96, 88, 94, 102, 66};
+        static const uint8_t chokes[SAMPLE_DRUM_PADS] = {2, 1, 1, 1, 1, 2, 2, 0};
+        for (unsigned pad = 0; pad < SAMPLE_DRUM_PADS; ++pad) {
+            uint8_t *pot = p->data + pad * SAMPLE_DRUM_PARAMS;
+            for (unsigned i = 0; i < SAMPLE_DRUM_PARAMS; ++i) pot[i] = (uint8_t)sampledrum_param(i)->def;
+            pot[SAMPLE_DRUM_LEVEL] = levels[pad];
+            pot[SAMPLE_DRUM_CHOKE] = chokes[pad];
+            /* Dayan strokes are recorded at C: tune them to the project Sa. */
+            if (pad >= P_NA && pad <= P_TE) pot[SAMPLE_DRUM_TUNE] = (uint8_t)(24 + (root > 6 ? (int)root - 12 : (int)root));
+            pot[SAMPLE_DRUM_VELOCITY_LPF] = 40;
+        }
+    } else if (v->kind == CLAPS) {
+        p->type = GROOVE_808;
         unsigned at = D8_NUM;
         for (unsigned variant = 0; variant < 2; ++variant)
             for (unsigned part = 0; part <= D8_NUM; ++part)
                 for (int i = 0; i < drum808_nparams((int)part); ++i) {
                     const fm1_param_t *d = drum808_param((int)part, i);
-                    static const uint8_t levels[D8_NUM] = {70,52,46,42,38,36,46,28,25,30,29};
-                    static const uint8_t pans[D8_NUM] = {64,64,49,64,79,54,72,80,47,77,72};
                     unsigned value = d->def;
                     if (!strcmp(d->name, "Sound")) value = variant;
-                    if (part < D8_NUM) {
-                        if (!strcmp(d->name, "Level")) value = levels[part];
-                        else if (!strcmp(d->name, "Pan")) value = pans[part];
-                        else if (!strcmp(d->name, "Rev")) value = part == D8_SD || part == D8_CP ? 24 : 9;
-                        else if (!strcmp(d->name, "Dly")) value = part == D8_RS ? 12 : 0;
-                        else if (!strcmp(d->name, "Decay") && part == D8_SD) value = 84;
-                    }
+                    if (part < D8_NUM && !strcmp(d->name, "Rev")) value = part == D8_CP ? 30 : 10;
                     p->data[at++] = (uint8_t)value;
                 }
-    } else if (v->source == GROOVE_SAMPLE) {
-        p->sampler_pads = SAMPLE_DRUM_PADS;
-        for (unsigned pad = 0; pad < SAMPLE_DRUM_PADS; ++pad) {
-            uint8_t *pot = p->data + pad * SAMPLE_DRUM_PARAMS;
-            for (unsigned i = 0; i < SAMPLE_DRUM_PARAMS; ++i) pot[i] = sampledrum_param(i)->def;
-            static const uint8_t levels[SAMPLE_DRUM_PADS] = {105,83,75,83,72,73,58,62};
-            pot[SAMPLE_DRUM_LEVEL] = levels[pad];
-            pot[SAMPLE_DRUM_VELOCITY_LPF] = pad == 0 ? 12 : 30;
-            if (pad == 6 || pad == 7) pot[SAMPLE_DRUM_CHOKE] = 1;
-        }
-    } else if (v->source == GROOVE_PLUCK) {
-        static const uint8_t pluck[3][4] = {{88,70,24,48},{103,52,24,66},{79,89,24,42}};
-        memcpy(p->data, pluck[v->tone], 4);
     } else {
-        p->program = p->data[0] = v->tone; p->data[1] = 16;
-        p->data[2] = 24; p->data[3] = v->role == BASS ? 20 : 38;
+        p->type = GROOVE_DX7;
+        fm_voice(p, v->program);
+        if (v->kind == BASS) p->controls.mono = 1;
     }
     p->data[209] = v->sends;
 }
 const char *groove_factory_name(unsigned index)
 {
-    return index < GROOVE_FACTORY_PROJECTS ? scenes[index].name : NULL;
+    return index < GROOVE_FACTORY_PROJECTS ? projects[index].name : NULL;
+}
+/* Raga (raga.c index) and intonation that screen.c applies after loading a
+ * factory project; RAGA_OFF for an invalid index. */
+unsigned groove_factory_raga(unsigned index, unsigned *shruti)
+{
+    if (index >= GROOVE_FACTORY_PROJECTS) return 0;
+    if (shruti) *shruti = projects[index].shruti;
+    return projects[index].raga;
 }
 int groove_factory_build(unsigned index, struct groove_project *p)
 {
     if (!p || index >= GROOVE_FACTORY_PROJECTS) return GROOVE_PROJECT_INVALID;
-    const struct scene *s = &scenes[index];
+    const struct project *s = &projects[index];
     memset(p, 0, sizeof *p);
     memset(p->name, ' ', sizeof p->name); memcpy(p->name, s->name, strlen(s->name));
-    p->tempo = s->bpm; p->mute = (uint8_t)(255U << s->count);
-    unsigned delay = FM1_SAMPLE_RATE * 60U * s->delay_steps / (s->bpm * 32U);
-    p->effects[0] = s->decay;
-    p->effects[1] = (uint8_t)((delay - 166U + 7U) / 14U);
+    p->tempo = s->bpm;
+    unsigned cycle = s->spm * s->matras, steps = cycle;
+    while (steps * 2 <= 64) steps *= 2;
+    if (steps > 64 || steps % 16) return GROOVE_PROJECT_INVALID;
+    cycle_steps = cycle;
+    p->effects[0] = s->reverb;
+    p->effects[1] = GROOVE_DELAY_DEFAULT;
     p->effects[2] = s->feedback; p->effects[3] = s->fx_level;
     groove_sequence_defaults(&p->sequence); p->sequence.swing = s->swing;
-    static const uint8_t open_chords[2][8] = {{4,4,11,14},{4,3,10,14}};
-    memcpy(p->sequence.chord[12], open_chords, sizeof open_chords);
     groove_project_arp_defaults(p);
+    unsigned count = 0;
+    while (count < 5 && s->part[count].level) ++count;
+    p->mute = (uint8_t)(255U << count);
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t) {
-        const struct part empty = {GROOVE_PSG,LEAD,0,100,0};
-        const struct part *v = t < s->count ? &s->part[t] : &empty;
-        preset(&p->preset[t], v);
-        if (t >= s->count) continue;
-        for (unsigned bar = 0; bar < 4; ++bar) {
-            unsigned root = bar_root(s, bar), minor = bar_minor(s, bar);
-            for (unsigned i = 0; i < 16; ++i) {
-                struct groove_step *n = &p->step[t][bar * 16 + i];
-                unsigned bit = 1U << i, chord = 0, gate = 7, tie = 0, pitch = root + 24;
-                if (v->role == BEAT || v->role == PERC) {
-                    const uint16_t *b = beats[s->rhythm];
-                    unsigned sample = v->source == GROOVE_SAMPLE;
-                    if (v->role == BEAT && (b[0] & bit)) n->drums |= 1U;
-                    if (b[1] & bit) n->drums |= (uint16_t)(1U << (v->role == PERC && sample ? 2 : 1));
-                    if (b[2] & bit) n->drums |= (uint16_t)(1U << (sample ? 6 : 10));
-                    if (b[3] & bit) {
-                        n->drums &= (uint16_t)~(1U << (sample ? 6 : 10));
-                        n->drums |= (uint16_t)(1U << (sample ? 7 : 9));
-                    }
-                    if ((b[4] & bit) && (bar & 1U)) n->drums |= (uint16_t)(1U << (sample ? 2 : 5));
-                    if (bar == 3 && i == 15) n->drums |= (uint16_t)(1U << (sample ? 4 : 3));
-                    if (n->drums) n->velocity = (uint8_t)((n->drums & 3U) ? 100 : i % 4 == 0 ? 74 : 59 + (bar & 1U)*4);
-                    continue;
-                }
-                if (v->role == BASS) {
-                    if (!(bass_masks[s->motif] & bit)) continue;
-                    pitch = root + (i == 14 ? 12U : i == 7 || i == 11 ? 7U : 0U);
-                    gate = 12;
-                } else if (v->role == KEYS || v->role == PAD || v->role == STAB) {
-                    unsigned mask = v->role == STAB ? 0x0444 : v->role == KEYS ? 0x0909 : 0x0001;
-                    if (!(mask & bit)) continue;
-                    pitch = root + 12; chord = minor ? 2 : 1;
-                    if (v->role == KEYS && v->source == GROOVE_DX7) chord = 13U + minor;
-                    if (v->role == PAD) { gate = 15; tie = 1; }
-                    else if (v->role == KEYS) { gate = 12; tie = i == 0 || i == 8; }
-                    else gate = 9;
-                } else if (v->role == ARP) {
-                    if (i & 1U) continue;
-                    const unsigned offsets[4] = {0,minor ? 3U : 4U,7,12};
-                    pitch = root + 24 + offsets[(i / 2 + bar) % 4];
-                    gate = 9;
-                } else {
-                    int degree = melodies[s->motif][i];
-                    if (degree < 0) continue;
-                    static const uint8_t scale[2][7] = {{0,2,4,7,9,12,14},{0,3,5,7,10,12,15}};
-                    pitch = root + 24 + scale[minor][degree]; gate = 11;
-                }
-                n->note = (uint8_t)pitch;
-                n->velocity = (uint8_t)(i % 4 == 0 ? 100 : i % 2 == 0 ? 88 : 76);
-                n->drums = (uint16_t)(chord | (gate << 5) | (tie << 12));
-            }
+        if (t >= count) {
+            /* Unused tracks stay empty, muted and on the small PSG engine. */
+            struct groove_preset *e = &p->preset[t];
+            e->type = GROOVE_PSG; e->volume = 100; e->modified = 1;
+            e->controls.envelope[2] = 100;
+            e->program = e->data[0] = 0; e->data[1] = 16; e->data[2] = 24; e->data[3] = 38;
+            e->sequence_pages = (uint8_t)(steps == 64 ? 0 : steps / 16);
+            continue;
         }
+        const struct part *v = &s->part[t];
+        preset(&p->preset[t], v, 0);
+        p->preset[t].sequence_pages = (uint8_t)(steps == 64 ? 0 : steps / 16);
+        last_note[t] = -1;
+        if (v->kind == TABLA) {
+            sargam_mode = 2;
+            for (unsigned at = 0; at < steps; at += cycle) {
+                expand(p, t, v->text, at, s->spm, steps, tabla_event);
+            }
+            sargam_mode = 0;
+        } else if (v->kind == TANPURA) {
+            /* Four strings, about one pluck per 1.1 s, aligned to whole matras. */
+            static const int8_t strings[4] = {-5, 0, 0, -12};
+            unsigned step_ms = 15000U / s->bpm, spacing = s->spm;
+            while ((spacing + s->spm) * step_ms <= 1250U) spacing += s->spm;
+            for (unsigned at = 0, n = 0; at < steps; at += spacing, ++n) {
+                struct groove_step *c = &p->step[t][at];
+                c->note = (uint8_t)(60 + strings[n % 4]);
+                c->velocity = (uint8_t)(n % 4 == 3 ? 100 : 88);
+                c->drums = (uint16_t)(15U << 5);
+            }
+        } else if (v->kind == MELODY || v->kind == BASS || v->kind == CHORDS) {
+            base_note = (uint8_t)(v->kind == BASS ? 48 : 60);
+            melody_chord = v->kind == CHORDS ? 10U : s->chord;
+            sargam_mode = 1;
+            unsigned at = 0;
+            while (at < steps) {
+                unsigned used = expand(p, t, v->text, at, s->spm, steps, melody_event);
+                if (!used) break;
+                at += used;
+            }
+            sargam_mode = 0;
+            melody_close(p, t, steps);
+        } else if (v->kind == DRUMS) {
+            /* Voice transposes differ: keep each drum in its natural register. */
+            drum_low = v->program == SV_KARTAL ? 72 : 60;
+            drum_high = v->program == SV_KARTAL ? 79 : v->program == SV_DHOL ? 70 : 74;
+            step_string(p, t, v->text, steps, DRUMS);
+        } else step_string(p, t, v->text, steps, CLAPS);
+        /* Patterns written for 16 steps repeat over the whole length. */
     }
     return groove_project_valid(p) ? 0 : GROOVE_PROJECT_INVALID;
 }

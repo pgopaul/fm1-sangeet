@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
- * Synthesized vocal samples for browser initialization. */
+ * FM1 Sangeet built-in sample bank: synthesized tabla strokes and manjira.
+ *
+ * Modal synthesis, no recordings: each stroke is a sum of exponentially
+ * decaying partials plus a short strike transient. The dayan (right drum)
+ * uses the near-harmonic modes produced by its syahi (1:2:3:4:5); the
+ * bayan (left drum) is lower and less harmonic, and GHE glides upward the
+ * way a player's wrist raises its pitch. Dayan strokes are pitched at C4,
+ * so pad TUNE 24 means Sa = C; each semitone of TUNE moves Sa by one key.
+ *
+ * Pads (MIDI notes): 0 GE 36, 1 NA 38, 2 TIN 37, 3 TUN 41, 4 TE 47,
+ * 5 KE 48, 6 GHE 42, 7 MANJIRA 46. Dha = NA + GE, Dhin = TIN + GE. */
 #ifndef FM1_DEMO_BANK_H
 #define FM1_DEMO_BANK_H
 #include <math.h>
@@ -8,103 +18,111 @@ static void demo_put32(uint8_t *p, uint32_t value)
 {
     for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(value >> (8*i));
 }
-struct demo_formant { double a, r2, gain, y1, y2; };
+struct tabla_mode { double ratio, amp, t60; };
+struct tabla_stroke {
+    const char *name;
+    double seconds, hz, glide, glide_time;   /* glide: final/initial pitch ratio. */
+    double click, click_hz, thump, thump_t;  /* Strike noise and low body thump. */
+    double level;
+    struct tabla_mode mode[8];
+};
+static const struct tabla_stroke tabla_strokes[SAMPLE_DRUM_PADS] = {
+    /* GE: open bayan, slight upward settle after the strike. */
+    {"GE", 1.30, 98.0, 1.04, 0.06, 0.06, 900, 0.55, 0.030, 23500,
+     {{1,1.00,1.05},{1.52,0.18,0.30},{2.03,0.22,0.45},{2.91,0.12,0.22},{3.97,0.06,0.14}}},
+    /* NA: rim stroke, fundamental damped, bright ringing 2nd/3rd modes. */
+    {"NA", 1.10, 261.63, 1.0, 0.0, 0.30, 4200, 0.08, 0.004, 21500,
+     {{1,0.22,0.10},{2,1.00,0.95},{3,0.70,0.75},{4,0.42,0.55},{5,0.26,0.40},{6.08,0.10,0.18},{7.2,0.05,0.10}}},
+    /* TIN: between syahi and rim, rounder, fundamental present. */
+    {"TIN", 1.25, 261.63, 1.0, 0.0, 0.16, 3000, 0.10, 0.006, 21000,
+     {{1,0.85,1.00},{2,0.62,0.80},{3,0.40,0.55},{4,0.20,0.38},{5,0.10,0.26}}},
+    /* TUN: open centre stroke, long fundamental. */
+    {"TUN", 1.70, 261.63, 0.995, 0.08, 0.10, 2200, 0.18, 0.008, 22000,
+     {{1,1.00,1.60},{2,0.24,0.60},{3,0.12,0.35},{4,0.05,0.20}}},
+    /* TE (TIT): flat fingers on the syahi, damped at once. */
+    {"TE", 0.26, 261.63, 1.0, 0.0, 0.45, 2600, 0.50, 0.012, 19000,
+     {{1,0.50,0.05},{1.59,0.40,0.04},{2.14,0.30,0.035},{2.65,0.22,0.03},{3.16,0.15,0.025}}},
+    /* KE (KAT): flat hand on the bayan, closed thud. */
+    {"KE", 0.22, 98.0, 1.0, 0.0, 0.35, 1400, 0.80, 0.020, 20000,
+     {{1,0.70,0.06},{1.71,0.45,0.045},{2.63,0.30,0.035},{3.5,0.15,0.03}}},
+    /* GHE: bayan meend, pitch rises about a fourth. */
+    {"GHE", 1.60, 92.0, 1.40, 0.45, 0.05, 900, 0.50, 0.030, 23000,
+     {{1,1.00,1.30},{2.03,0.20,0.50},{2.91,0.10,0.25},{3.97,0.05,0.15}}},
+    /* MANJIRA: a pair of small cymbals; two slightly detuned partial sets. */
+    {"MANJIRA", 2.20, 1460.0, 1.0, 0.0, 0.40, 9000, 0.0, 0.001, 16500,
+     {{1,0.60,2.0},{1.637,0.50,1.8},{2.445,0.55,1.6},{3.301,0.40,1.3},{4.185,0.30,1.1},{5.062,0.22,0.9},{5.993,0.18,0.8},{6.986,0.12,0.6}}},
+};
 static const uint8_t *demo_bank(unsigned *bytes)
 {
     static uint8_t *bank;
     static unsigned total;
-    static const char *const names[SAMPLE_DRUM_PADS] = {
-        "BWOOM", "PAH", "HEY", "WAH", "HAHA", "YOI", "TSI", "SHAA"
-    };
-    /* Bass/backbeat/response, three character sounds, closed/open mouth hats.
-     * Five-character names also remain distinct on the hardware LCD. */
-    static const unsigned duration[SAMPLE_DRUM_PADS] = {14080,8960,10240,15360,30080,14720,2880,10240};
-    static const double vowels[5][3] = {
-        {330,850,2400}, {760,1250,2700}, {500,1900,2650},
-        {310,2300,3000}, {460,900,2500}
-    }; /* oo, ah, eh, ee, oh */
-    static const uint8_t from[SAMPLE_DRUM_PADS] = {0,1,2,0,1,4,3,1};
-    static const uint8_t to[SAMPLE_DRUM_PADS] = {4,1,3,1,1,3,3,1};
-    static const double pitch[SAMPLE_DRUM_PADS][2] = {
-        {135,64},{185,135},{245,175},{140,95},{260,170},{170,340},{250,250},{190,130}
-    };
+    const double pi = 3.141592653589793, rate = 32000.0;
     if (!bank) {
         uint8_t *candidate = calloc(SAMPLE_DRUM_BANK_BYTES, 1);
-        float *work = malloc(32000 * sizeof *work);
-        int16_t *pcm = malloc(32000 * sizeof *pcm);
+        float *work = malloc(80000 * sizeof *work);
+        int16_t *pcm = malloc(80000 * sizeof *pcm);
         unsigned offset = SAMPLE_DRUM_BANK_HEADER;
-        uint32_t random = 1;
+        uint32_t random = 0x2545f491u;
         if (!candidate || !work || !pcm) goto failed;
         for (unsigned pad = 0; pad < SAMPLE_DRUM_PADS; ++pad) {
-            struct demo_formant filter[3] = {{0}};
-            const unsigned frames = duration[pad];
-            double phase = 0, previous = 0, x1 = 0, x2 = 0, low_noise = 0;
-            double peak = 0, mean = 0;
+            const struct tabla_stroke *s = &tabla_strokes[pad];
+            const unsigned frames = (unsigned)(s->seconds * rate);
+            if (frames > 80000) goto failed;
+            double phase[8][2] = {{0}}, peak = 0;
+            double noise_lp = 0, noise_hp = 0, thump_phase = 0;
             for (unsigned i = 0; i < frames; ++i) {
-                const double t = i / 32000.0, u = (double)i / (frames - 1);
-                double slide = 1-exp(-u*4), envelope = exp(-u*(pad == 0 ? 5 : 2.2));
-                double hz = pitch[pad][0] + (pitch[pad][1]-pitch[pad][0])*slide;
-                if (pad == 4) {
-                    /* Four separated, descending "ha" pulses. */
-                    double syllable = t*4.7, pulse = syllable-floor(syllable);
-                    envelope *= sin(3.141592653589793*fmin(1,pulse/0.72));
-                    hz += 45*sin(6.283185307179586*pulse);
+                const double t = i / rate;
+                /* Pitch path: strike tension (slightly sharp) then optional glide. */
+                double bend = 1 + 0.012 * exp(-t / 0.025);
+                if (s->glide != 1.0) {
+                    double u = s->glide_time > 0 ? fmin(1, t / s->glide_time) : 1;
+                    u = u * u * (3 - 2 * u);
+                    bend *= pow(s->glide, u);
                 }
-                if (pad == 5) hz += 35*sin(u*3.141592653589793);
-                hz *= 1 + 0.012*sin(t*33);
-                phase += hz/32000; phase -= floor(phase);
-                double glottal = phase < 0.40 ? 0.5-0.5*cos(3.141592653589793*phase/0.40)
-                                 : phase < 0.58 ? cos(3.141592653589793*(phase-0.40)/0.36) : 0;
-                random = random*1664525u + 1013904223u;
-                double noise = (double)(random >> 8)/8388608.0-1;
-                low_noise += (noise-low_noise)*0.18;
-                double breath = noise-low_noise;
-                double source = (glottal-previous)*140/hz + noise*0.004;
-                previous = glottal;
-                if (pad == 6) source = noise*0.20;
-                if (pad == 7) source = source*0.6 + noise*0.12;
-                double voice = 0;
-                for (unsigned j = 0; j < 3; ++j) {
-                    struct demo_formant *f = &filter[j];
-                    if (!(i & 31U)) {
-                        double frequency = vowels[from[pad]][j] + (vowels[to[pad]][j]-vowels[from[pad]][j])*slide;
-                        double r = exp(-3.141592653589793*(90+60*j)/32000);
-                        f->a = 2*r*cos(6.283185307179586*frequency/32000);
-                        f->r2 = r*r; f->gain = (1-r)*0.5;
+                double value = 0;
+                for (unsigned m = 0; m < 8; ++m) {
+                    const struct tabla_mode *mode = &s->mode[m];
+                    if (mode->amp <= 0) continue;
+                    double decay = exp(-6.907755 * t / mode->t60);
+                    unsigned pairs = pad == 7 ? 2 : 1;   /* Manjira: two cymbals. */
+                    for (unsigned c = 0; c < pairs; ++c) {
+                        double hz = s->hz * mode->ratio * bend * (c ? 1.0127 : 1.0);
+                        if (hz >= rate * 0.45) continue;
+                        phase[m][c] += hz / rate;
+                        phase[m][c] -= floor(phase[m][c]);
+                        value += mode->amp * decay * sin(2 * pi * phase[m][c]) / pairs;
                     }
-                    double y = f->gain*(source-x2) + f->a*f->y1-f->r2*f->y2;
-                    f->y2 = f->y1; f->y1 = y;
-                    voice += y*(j == 0 ? 1 : j == 1 ? 0.75 : 0.35);
                 }
-                x2 = x1; x1 = source;
-                double value = voice*14;
-                if (pad == 0) value += 0.22*sin(6.283185307179586*phase)*exp(-t*9);
-                if (pad == 1 || pad == 2) value += breath*0.18*exp(-t*100);
-                if (pad == 6) value += breath*0.28*exp(-t*48);
-                if (pad == 7) value += breath*0.12*exp(-t*10);
-                value *= envelope;
-                work[i] = (float)value; mean += value;
-            }
-            mean /= frames;
-            for (unsigned i = 0; i < frames; ++i) {
-                double fade = fmin(1, fmin(i/48.0, (frames-1-i)/512.0));
-                work[i] = (float)((work[i]-mean)*fade);
-                if (fabs(work[i]) > peak) peak = fabs(work[i]);
+                /* Strike: band-limited noise burst, then a low thump. */
+                random = random * 1664525u + 1013904223u;
+                double noise = (double)(random >> 8) / 8388608.0 - 1;
+                double a = 1 - exp(-2 * pi * s->click_hz / rate);
+                noise_lp += (noise - noise_lp) * a;
+                double band = pad == 7 ? noise - noise_lp : noise_lp - noise_hp;
+                noise_hp += (noise_lp - noise_hp) * (1 - exp(-2 * pi * 300.0 / rate));
+                value += s->click * band * exp(-t / (pad == 7 ? 0.012 : 0.0025));
+                if (s->thump > 0) {
+                    thump_phase += s->hz * 0.5 * bend / rate;
+                    value += s->thump * sin(2 * pi * thump_phase) * exp(-t / s->thump_t);
+                }
+                work[i] = (float)value;
+                if (fabs(value) > peak) peak = fabs(value);
             }
             if (!(peak > 0)) goto failed;
-            double level = pad == 0 ? 23500 : pad == 6 || pad == 7 ? 16500 : 21000;
-            for (unsigned i = 0; i < frames; ++i) pcm[i] = (int16_t)(work[i]*level/peak);
+            for (unsigned i = 0; i < frames; ++i) {
+                double fade = fmin(1, fmin(i / 8.0, (frames - 1 - i) / 640.0));
+                pcm[i] = (int16_t)(work[i] * fade * s->level / peak);
+            }
             unsigned size = ((frames+SAMPLE_DRUM_CHUNK_FRAMES-1)/SAMPLE_DRUM_CHUNK_FRAMES)*SAMPLE_DRUM_CHUNK_BYTES;
             if (size > SAMPLE_DRUM_BANK_BYTES-offset) goto failed;
             uint8_t *encoded = fm1_sea_encode(pcm, frames, sample_dqt);
             if (!encoded) goto failed;
             uint8_t *entry = candidate+32+pad*28;
             demo_put32(entry,offset); demo_put32(entry+4,frames); demo_put32(entry+8,size);
-            memcpy(entry+12,names[pad],strlen(names[pad]));
+            memcpy(entry+12,s->name,strlen(s->name));
             memcpy(candidate+offset,encoded,size); offset += size; free(encoded);
         }
-        /* Existing 512-byte, 16-entry disk layout; the last eight are empty.
-         * Eight playable pads; retain the compatible on-disk format. */
+        /* Existing 512-byte, 16-entry disk layout; the last eight are empty. */
         for (unsigned pad = SAMPLE_DRUM_PADS; pad < 16; ++pad) demo_put32(candidate+32+pad*28,offset);
         demo_put32(candidate,0x53314d46); demo_put32(candidate+4,1);
         demo_put32(candidate+8,offset); demo_put32(candidate+20,32000);

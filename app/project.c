@@ -5,6 +5,7 @@
  * overlap a legacy sample bank before changing Flash. */
 #include "instrument.h"
 #include "tuning_hook.h"
+#include "raga.h"
 #include "fm_patch.h"
 #include <stddef.h>
 #include <stdlib.h>
@@ -811,9 +812,18 @@ void groove_project_poll(void)
         if (r == FM1_FLASH_BUSY) return;
         session_pending = 1; if (r) settings_result = r;
     }
-    if (restore_pending && groove_project_load_slot(settings.slot) != FM1_FLASH_BUSY) {
-        restore_pending = 0;
-        groove_project_clean();
+    if (restore_pending) {
+        int r = groove_project_load_slot(settings.slot);
+        if (r != FM1_FLASH_BUSY) {
+            restore_pending = 0;
+            /* FM1 Sangeet: an empty instrument starts on the Teentaal riyaaz
+             * project with its raga, instead of the generic default tracks. */
+            if (r == GROOVE_PROJECT_EMPTY && !groove_factory_load(0)) {
+                unsigned shruti = 0, raga = groove_factory_raga(0, &shruti);
+                (void)raga_select(raga, 0, shruti ? RAGA_TUNE_SHRUTI : RAGA_TUNE_EQUAL, RAGA_KEYS_ALL);
+            }
+            groove_project_clean();
+        }
     }
     if (!restore_pending && session_pending) {
         int r = session_settings_load(0);

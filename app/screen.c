@@ -3,6 +3,7 @@
 #include "fm_patch.h"
 #include "version.h"
 #include "fm1_engine_control.h"
+#include "raga.h"
 #include <string.h>
 enum {
     BACK = 0x0000,
@@ -147,7 +148,7 @@ static void text(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t
 }
 /* Eight tracks stay visible on HOME. SEQ maps the sixteen white keys to one
  * quarter of the 64-step pattern. All drawing and edits run on app_control. */
-enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP };
+enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP, RAGA };
 enum { OCT_DOWN, OCT_UP, FX, SCL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC };
 #define BUTTON(b) (1U << (b))
 static const uint16_t colors[8] = {0x3c9f, 0x07bf, 0x4eae, 0x06d4, 0xac9f, 0xed18, 0xff06, 0xfba5};
@@ -530,7 +531,7 @@ static __attribute__((noinline)) void overview(const struct groove_view v[8])
         cache->title_cache = title;
         paint_fill(0, 32, 240, 13, BACK);
         text(8, 35, project_name, 1, ACCENT, BACK);
-        text(86, 35, "OPEN " FM1_RELEASE_VERSION, 1, DIM, BACK);
+        text(86, 35, "SANGEET ", 1, DIM, BACK);
         text(146, 35, step_follow ? "PAGE" : "STEP", 1, DIM, BACK);
         number(178, 35, step_follow ? first + 1 : cursor + 1, 2, 1, TEXT, BACK);
         text(190, 35, step_follow ? "-" : "/", 1, DIM, BACK);
@@ -1252,7 +1253,7 @@ static void leds(const struct groove_view *v, unsigned visible)
         | ((step_pages ? first + 16 < v->sequence_length : octave > 0) << OCT_UP)
         | ((visible == OVERVIEW) << HOME) | ((visible == EFFECTS) << FX)
         | ((groove_arp_enabled(track) != 0) << ARP)
-        | ((visible == FM_EDIT && (fm_group == 4 || fm_group == 5)) << SCL)
+        | (((visible == FM_EDIT && (fm_group == 4 || fm_group == 5)) || visible == RAGA) << SCL)
         | ((visible == STEPS || visible == ACTIONS || visible == STEP_EDIT || visible == RHYTHM) << SEQ)
         | ((writing != 0) << REC)
         | ((v->playing != 0) << PLAY) | ((visible == MIX) << GLO)
@@ -1363,10 +1364,10 @@ static __attribute__((noinline, cold, minsize)) void boot_draw(void)
     if (cache->title_cache != 0) {
         cache->title_cache = 0;
         text(86, 48, "FM1", 4, TEXT, BACK);
-        text(81, 98, "OFFICIAL OPEN", 1, ACCENT, BACK);
-        text((240 - 12 * (sizeof FM1_RELEASE_VERSION - 1)) / 2, 120,
-             FM1_RELEASE_VERSION, 2, TEXT, BACK);
-        text(102, 208, "M-VAVE", 1, DIM, BACK);
+        text(78, 96, "SANGEET", 2, AMBER, BACK);
+        text((240 - 6 * (sizeof "RAGA TAAL RIYAAZ " FM1_SANGEET_VERSION - 1)) / 2, 120,
+             "RAGA TAAL RIYAAZ " FM1_SANGEET_VERSION, 1, ACCENT, BACK);
+        text(51, 208, "ON M-VAVE OPEN " FM1_RELEASE_VERSION, 1, DIM, BACK);
     }
     if (cache->middle_cache == boot_phase) return;
     cache->middle_cache = boot_phase;
@@ -1374,6 +1375,86 @@ static __attribute__((noinline, cold, minsize)) void boot_draw(void)
     for (unsigned i = 0; i < 8; ++i)
         paint_fill(58 + 16 * i, 166 - height[i] / 2, 12, height[i],
                    i < boot_phase ? colors[i] : PANEL);
+}
+/* Sargam tokens: S r R g G m M P d D n N. Lower case r g d n are komal
+ * (underlined); M is tivra Ma (tick above); ' marks taar saptak (dot above)
+ * and , marks mandra saptak (dot below), following Bhatkhande notation. */
+static void sargam_glyph(unsigned x, unsigned y, unsigned swara, int saptak, unsigned scale, uint16_t color)
+{
+    char letter[2] = {raga_swara_letter(swara), 0};
+    unsigned w = 5U * scale, h = 7U * scale;
+    text(x, y, letter, scale, color, BACK);
+    if (raga_swara_komal(swara)) paint_fill(x, y + h + 1, w, scale, color);
+    if (raga_swara_tivra(swara)) paint_fill(x + w / 2, y - 2 - 2 * scale, scale, 2 * scale, color);
+    if (saptak > 0) paint_fill(x + w / 2, y - 2 - scale, scale, scale, color);
+    if (saptak < 0) paint_fill(x + w / 2, y + h + 2 + scale, scale, scale, color);
+}
+static unsigned sargam(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t color)
+{
+    static const char tokens[] = "SrRgGmMPdDnN";
+    for (; *s; ++s) {
+        const char *at = strchr(tokens, *s);
+        if (!at || x + 6U * scale > FM1_SCREEN_WIDTH) continue;
+        int saptak = s[1] == '\'' ? 1 : s[1] == ',' ? -1 : 0;
+        sargam_glyph(x, y, (unsigned)(at - tokens), saptak, scale, color);
+        x += 6U * scale + 6U;
+    }
+    return x;
+}
+static __attribute__((noinline)) void raga_draw(const struct groove_view *v)
+{
+    static const char *const pitch[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+    static const char *const tunings[RAGA_TUNE_MODES] = {"EQUAL", "SHRUTI"};
+    static const char *const keys[RAGA_KEYS_MODES] = {"ALL", "LOCK", "SNAP"};
+    unsigned index = raga_current(), drums = groove_pad_count(track) != 0;
+    const struct raga_info *r = raga_get(index);
+    int saptak = 0;
+    unsigned swara = raga_swara(selected_note, &saptak);
+    uint32_t sig = index | (raga_root() << 8) | (raga_tune_mode() << 12) | (raga_keys_mode() << 14) |
+        ((uint32_t)selected_note << 16) | ((uint32_t)drums << 24) | ((uint32_t)(v->type & 15U) << 25);
+    if (cache->middle_cache != sig) {
+        cache->middle_cache = sig;
+        char line[40];
+        paint_fill(0, 31, 240, 163, BACK);
+        text(8, 35, "RAGA", 1, DIM, BACK);
+        /* Harmonium names: SAFED (white) 1-7 and KALI (black) 1-5. */
+        static const uint8_t key_number[12] = {1,1,2,2,3,4,3,5,4,6,5,7};
+        unsigned black = (0x54aU >> raga_root()) & 1U;
+        strcpy(line, "SA "); strcat(line, pitch[raga_root()]); strcat(line, black ? " KALI " : " SAFED ");
+        decimal(line + strlen(line), key_number[raga_root()], 1);
+        text(232 - 6U * (unsigned)strlen(line), 35, line, 1, AMBER, BACK);
+        text(8, 47, raga_name(index), 2, ACCENT, BACK);
+        raga_family(index, line);
+        text(8, 66, line, 1, DIM, BACK);
+        text(8, 82, "AROHA", 1, DIM, BACK);
+        sargam(8, 94, raga_aroha(index), 2, TEXT);
+        if (raga_avaroha(index)[0]) {
+            text(8, 120, "AVAROHA", 1, DIM, BACK);
+            sargam(8, 132, raga_avaroha(index), 2, TEXT);
+        }
+        text(8, 176, "NOTE", 1, DIM, BACK);
+        if (drums) text(44, 176, "DRUM TRACK - NO RAGA", 1, AMBER, BACK);
+        else {
+            sargam_glyph(44, 172, swara, saptak, 2, GREEN);
+            int cents = raga_swara_cents(swara);
+            strcpy(line, cents > 0 ? "+" : ""); decimal(line + strlen(line), cents, 1);
+            strcat(line, " CENTS");
+            text(64, 176, line, 1, index != RAGA_OFF && !(r->mask & (1U << swara)) ? AMBER : TEXT, BACK);
+        }
+    }
+    char number_text[12];
+    decimal(number_text, (int)index, 2);
+    knob(0, "RAGA", number_text, ACCENT);
+    knob(1, "SA", pitch[raga_root()], AMBER);
+    knob(2, "TUNING", tunings[raga_tune_mode()], GREEN);
+    knob(3, "KEYS", keys[raga_keys_mode()], TEXT);
+    const char *hint = notice ? notice : "SELECT TRACK  SCL FM EDIT  HOME";
+    uint32_t hint_sig = signature(1, hint, (unsigned)strlen(hint));
+    if (hint_sig != cache->hint_cache) {
+        cache->hint_cache = hint_sig;
+        paint_fill(6, 231, 228, 7, BACK);
+        text(6, 231, hint, 1, DIM, BACK);
+    }
 }
 static void draw_page_body(const struct fm1_ble_status *ble)
 {
@@ -1410,6 +1491,10 @@ static void draw_page_body(const struct fm1_ble_status *ble)
         return;
     }
     header(v);
+    if (visible == RAGA) {
+        raga_draw(v);
+        return;
+    }
     if (visible >= SOURCE) {
         edit_page_draw(visible);
         return;
@@ -1727,6 +1812,11 @@ static int preset_load(unsigned start, uint32_t now)
 {
     project_result = preset_bank ? groove_factory_load(preset_slot) : groove_project_load_slot(preset_slot);
     if (project_result) { page = PRESET_BROWSER; return project_result; }
+    if (preset_bank) {
+        /* Factory taals carry their raga; tuning then saves with the project. */
+        unsigned shruti = 0, raga = groove_factory_raga(preset_slot, &shruti);
+        (void)raga_select(raga, 0, shruti ? RAGA_TUNE_SHRUTI : RAGA_TUNE_EQUAL, raga_keys_mode());
+    }
     unsigned channels = 0; uint32_t keep = 0;
     for (unsigned t = 0; t < GROOVE_TRACKS; ++t)
         if (groove_track_role(t) == GROOVE_TRACK_PLAY) channels |= 1U << groove_midi_input_channel(t);
@@ -2001,6 +2091,9 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         } else if (pressed & BUTTON(FX)) {
             if (page != EFFECTS) effects_page = 0;
             open_subpage(EFFECTS);
+        } else if ((pressed & BUTTON(SCL)) && page != RAGA && page != FM_EDIT &&
+                   !(page == TONE_EDIT && advanced_edit)) {
+            page = RAGA;
         } else if (pressed & BUTTON(SCL)) {
             if (groove_source_type(track) == GROOVE_DX7) {
                 op = operator_selected[track] < 6 ? operator_selected[track] : 0;
@@ -2119,6 +2212,17 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
                 page = music_page;
             }
         }
+        goto controls_done;
+    }
+    if (page == RAGA) {
+        int changed = 0;
+        for (unsigned col = 0; col < 4; ++col)
+            if (controls->encoders[2 + col]) { (void)raga_edit(col, controls->encoders[2 + col]); changed = 1; }
+        if (controls->encoders[6]) { (void)raga_edit(0, controls->encoders[6]); changed = 1; }
+        select_track(controls->encoders[0]);
+        if (controls->encoders[1]) { (void)raga_edit(1, controls->encoders[1]); changed = 1; }
+        /* Held notes keep their old pitch; the new raga applies to later keys. */
+        if (changed) groove_project_touch();
         goto controls_done;
     }
     if (page == ACTIONS) {
@@ -2558,6 +2662,7 @@ controls_done:
     }
     for (unsigned key = 0; key < 27; ++key) {
         unsigned note = groove_key_note(track, key, octave);
+        if (note < 128 && groove_pad_count(track) == 0) note = raga_filter(note);
         if (key_note[key] != 0xff &&
             (mode || !(keys & (1U << key)) ||
              (key_note[key] != note && !(project_keys & (1U << key))) || key_track[key] != track)) {
@@ -2768,7 +2873,7 @@ unsigned groove_screen_web_mask(void)
     if (glo_down && glo_used) return 0;
     if (page == OVERVIEW || page == STEPS || page == MIX || page == FM_EDIT ||
         page == FM_ENV || page == FM_LFO || page == TONE_EDIT || page == EFFECTS ||
-        page == STEP_EDIT || page == RHYTHM || page == FM_QUICK || page == ARP_EDIT) {
+        page == STEP_EDIT || page == RHYTHM || page == FM_QUICK || page == ARP_EDIT || page == RAGA) {
         for (unsigned i = 0; i < 4; ++i)
             if (web_knobs[i][0][0] && strcmp(web_knobs[i][0], "-") &&
                 web_knobs[i][1][0] && strcmp(web_knobs[i][1], "--")) mask |= 1U << i;
