@@ -60,11 +60,16 @@ The workbench is `build\official-web\FM1-Official-Open-Source.html`. Open it in 
 
 Do not edit anything under `sdk\`: the build refuses to run if the SDK files differ from `sdk\manifest.json`. All Sangeet changes are in `app\`, `web\synth\demo_bank.h`, `gen\` and `tools\sangeet\`.
 
-### Linux/macOS preview build
+### Linux/macOS preview and workbench build
+
+`Build-Sangeet.ps1 -Package` downloads a 518 MB Windows WebAssembly compiler to build the simulator. `build_web_linux.py` builds the same page on Linux or macOS, either as a local preview or, with `--package`, as the all-in-one workbench around a firmware built on Windows:
 
 ```bash
 # WASI SDK 27 from github.com/WebAssembly/wasi-sdk/releases
 python3 tools/sangeet/build_web_linux.py . /path/to/wasi-sdk-27.0 build/sangeet-preview.html
+python3 tools/sangeet/build_web_linux.py . /path/to/wasi-sdk-27.0 FM1-Sangeet-Workbench.html \
+    --package build/dx7/generated/FM1_OFFICIAL_OPEN.fwsc <build_id from build/dx7/build-identity.json> \
+    --source-url https://github.com/pgopaul/fm1-sangeet
 ```
 
 `tools/sangeet/*.js` are headless tests:
